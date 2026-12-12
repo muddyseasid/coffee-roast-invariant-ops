@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
+from typing import Any
 
 from coffee_roast_invariant.bean_lot_reducer.contracts import LotReductionSnapshot
 from coffee_roast_invariant.scorch_anomaly_gate.contracts import (
@@ -61,6 +62,23 @@ class ScorchAnomalyGateService:
         else:
             self._baseline_index = Decimal(restored_baseline)
             self._observations = 1
+
+    def capture_state(self) -> dict[str, Any]:
+        """Capture the exact live gate state for lossless later restoration."""
+        return {
+            "profile_epoch": self._active_epoch,
+            "baseline": None if self._baseline_index is None else str(self._baseline_index),
+            "observations": self._observations,
+            "quarantined": dict(self._quarantined_drums),
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        """Restore a state captured by capture_state, including quarantine entries."""
+        self._active_epoch = int(state["profile_epoch"])
+        baseline = state["baseline"]
+        self._baseline_index = None if baseline is None else Decimal(str(baseline))
+        self._observations = int(state["observations"])
+        self._quarantined_drums = {str(drum): str(reason) for drum, reason in state["quarantined"].items()}
 
     def safe_normalized_weights(
         self,

@@ -23,12 +23,18 @@ from coffee_roast_invariant.roast_ckpt_store.contracts import (
 
 _SCHEMA_DDL: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS ledger_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS roast_checkpoints (version INTEGER PRIMARY KEY, profile_epoch INTEGER NOT NULL, batch_key TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL, step_index INTEGER NOT NULL, active_count INTEGER NOT NULL, caramelization_index TEXT NOT NULL, weights_json TEXT NOT NULL, reduction_digest TEXT NOT NULL, quarantined_json TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS roast_checkpoints (version INTEGER PRIMARY KEY, profile_epoch INTEGER NOT NULL, batch_key TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL, step_index INTEGER NOT NULL, active_count INTEGER NOT NULL, caramelization_index TEXT NOT NULL, weights_json TEXT NOT NULL, reduction_digest TEXT NOT NULL, quarantined_json TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, weights_full_json TEXT)",
     "CREATE TABLE IF NOT EXISTS drum_revisions (rev_id INTEGER PRIMARY KEY AUTOINCREMENT, checkpoint_version INTEGER NOT NULL, profile_epoch INTEGER NOT NULL, drum_id TEXT NOT NULL, lot_code TEXT NOT NULL, sample_count INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1)",
-    "CREATE TABLE IF NOT EXISTS retracted_roasts (retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, profile_epoch INTEGER NOT NULL, drum_id TEXT NOT NULL, lot_code TEXT NOT NULL, reason TEXT NOT NULL, retracted_count INTEGER NOT NULL, created_at_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS retracted_roasts (retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, profile_epoch INTEGER NOT NULL, drum_id TEXT NOT NULL, lot_code TEXT NOT NULL, reason TEXT NOT NULL, retracted_count INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, affected_boundary INTEGER)",
 )
 
 _GENESIS_WEIGHTS = '["0.450000000000","-0.150000000000","0.250000000000","0.150000000000"]'
+
+_BOUNDARY_SQL = (
+    "SELECT MIN(c.version) AS boundary FROM roast_checkpoints c "
+    "JOIN drum_revisions r ON r.checkpoint_version = c.version "
+    "WHERE c.status = 'ACTIVE' AND r.drum_id = ? AND (? = '' OR r.lot_code = ?)"
+)
 
 
 class RoastCkptStoreService:
@@ -57,12 +63,18 @@ class RoastCkptStoreService:
             try:
                 for stmt in _SCHEMA_DDL:
                     cur.execute(stmt)
+                self._migrate_retraction_boundary(cur)
+                self._migrate_checkpoint_full_weights(cur)
                 cur.execute("INSERT OR IGNORE INTO ledger_meta VALUES ('active_version', '0')")
                 cur.execute("INSERT OR IGNORE INTO ledger_meta VALUES ('active_epoch', '1')")
+                cur.execute("INSERT OR IGNORE INTO ledger_meta VALUES ('repaired_through_retraction_id', '0')")
                 cur.execute(
-                    "INSERT OR IGNORE INTO roast_checkpoints VALUES "
-                    "(0, 1, '__genesis__', 'genesis', 0, 0, '0.000000000000', ?, 'genesis', '[]', 'ACTIVE', 0)",
-                    (_GENESIS_WEIGHTS,),
+                    "INSERT OR IGNORE INTO roast_checkpoints "
+                    "(version, profile_epoch, batch_key, payload_hash, step_index, active_count, "
+                    "caramelization_index, weights_json, reduction_digest, quarantined_json, status, "
+                    "created_at_ms, weights_full_json) "
+                    "VALUES (0, 1, '__genesis__', 'genesis', 0, 0, '0.000000000000', ?, 'genesis', '[]', 'ACTIVE', 0, ?)",
+                    (_GENESIS_WEIGHTS, _GENESIS_WEIGHTS),
                 )
                 cur.execute("COMMIT")
             except Exception:
@@ -71,14 +83,42 @@ class RoastCkptStoreService:
                 raise
 
     @staticmethod
+    def _migrate_retraction_boundary(cur: sqlite3.Cursor) -> None:
+        """Add and backfill the affected_boundary audit column on legacy ledgers."""
+        cols = {row["name"] for row in cur.execute("PRAGMA table_info(retracted_roasts)").fetchall()}
+        if "affected_boundary" in cols:
+            return
+        cur.execute("ALTER TABLE retracted_roasts ADD COLUMN affected_boundary INTEGER")
+        cur.execute(
+            "UPDATE retracted_roasts SET affected_boundary = ("
+            "SELECT MIN(c.version) FROM roast_checkpoints c "
+            "JOIN drum_revisions r ON r.checkpoint_version = c.version "
+            "WHERE c.status = 'ACTIVE' AND r.drum_id = retracted_roasts.drum_id "
+            "AND (retracted_roasts.lot_code = '' OR r.lot_code = retracted_roasts.lot_code)"
+            ") WHERE affected_boundary IS NULL"
+        )
+
+    @staticmethod
+    def _migrate_checkpoint_full_weights(cur: sqlite3.Cursor) -> None:
+        """Add and backfill the full-precision restore weights on legacy ledgers."""
+        cols = {row["name"] for row in cur.execute("PRAGMA table_info(roast_checkpoints)").fetchall()}
+        if "weights_full_json" in cols:
+            return
+        cur.execute("ALTER TABLE roast_checkpoints ADD COLUMN weights_full_json TEXT")
+        cur.execute("UPDATE roast_checkpoints SET weights_full_json = weights_json WHERE weights_full_json IS NULL")
+
+    @staticmethod
     def _row_to_record(row: sqlite3.Row) -> RoastCheckpointRecord:
         w = json.loads(row["weights_json"])
         q = json.loads(row["quarantined_json"])
+        full_raw = row["weights_full_json"]
+        w_full = json.loads(full_raw) if full_raw else None
         return RoastCheckpointRecord(
             int(row["version"]), int(row["profile_epoch"]), str(row["batch_key"]), str(row["payload_hash"]),
             int(row["step_index"]), int(row["active_count"]), str(row["caramelization_index"]),
             (str(w[0]), str(w[1]), str(w[2]), str(w[3])), str(row["reduction_digest"]),
             tuple(str(item) for item in q), str(row["status"]), int(row["created_at_ms"]),
+            None if w_full is None else (str(w_full[0]), str(w_full[1]), str(w_full[2]), str(w_full[3])),
         )
 
     def _read_meta(self, cur: sqlite3.Cursor) -> tuple[int, int]:
@@ -120,6 +160,7 @@ class RoastCkptStoreService:
                 RetractionRecord(
                     int(r["retraction_id"]), int(r["profile_epoch"]), str(r["drum_id"]),
                     str(r["lot_code"]), str(r["reason"]), int(r["retracted_count"]), int(r["created_at_ms"]),
+                    None if r["affected_boundary"] is None else int(r["affected_boundary"]),
                 )
                 for r in rows
             )
@@ -137,11 +178,13 @@ class RoastCkptStoreService:
         reduction_digest: str,
         quarantined_drums: Sequence[str] = (),
         drum_revisions: Sequence[tuple[str, str, int]] = (),
+        weights_full: tuple[str, str, str, str] | None = None,
     ) -> CommitOutcome:
         """Atomically commit a checkpoint with optimistic locking and idempotency."""
         if not batch_key.strip():
             raise ValueError("batch_key must be non-empty")
         now_ms = int(time.time() * 1000)
+        full_weights = tuple(str(val) for val in (weights_full if weights_full is not None else weights))
 
         with self._lock:
             cur = self._conn.cursor()
@@ -150,7 +193,7 @@ class RoastCkptStoreService:
                 existing = cur.execute(
                     "SELECT * FROM roast_checkpoints WHERE batch_key = ?", (batch_key,)
                 ).fetchone()
-                if existing is not None:
+                if existing is not None and str(existing["status"]) == "ACTIVE":
                     if str(existing["payload_hash"]) == payload_hash:
                         rec = self._row_to_record(existing)
                         cur.execute("COMMIT")
@@ -172,11 +215,16 @@ class RoastCkptStoreService:
                     (next_ver,),
                 )
                 cur.execute(
-                    "INSERT INTO roast_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)",
+                    "INSERT INTO roast_checkpoints "
+                    "(version, profile_epoch, batch_key, payload_hash, step_index, active_count, "
+                    "caramelization_index, weights_json, reduction_digest, quarantined_json, status, "
+                    "created_at_ms, weights_full_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)",
                     (
                         next_ver, active_epoch, batch_key, payload_hash, int(step_index),
                         int(active_count), str(caramelization_index), json.dumps(list(weights)),
                         str(reduction_digest), json.dumps(sorted(set(quarantined_drums))), now_ms,
+                        json.dumps(list(full_weights)),
                     ),
                 )
                 for drum_id, lot_code, sample_count in drum_revisions:
@@ -200,17 +248,22 @@ class RoastCkptStoreService:
     def record_retraction(
         self, profile_epoch: int, drum_id: str, lot_code: str, reason: str, retracted_count: int
     ) -> RetractionRecord:
-        """Persist a late-drum retraction and deactivate matching drum revisions."""
+        """Persist a late-drum retraction, judge the tainted boundary, and deactivate revisions."""
         now_ms = int(time.time() * 1000)
         clean_drum, clean_lot = drum_id.strip().upper(), lot_code.strip().upper()
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
             try:
+                boundary_row = cur.execute(_BOUNDARY_SQL, (clean_drum, clean_lot, clean_lot)).fetchone()
+                boundary = boundary_row["boundary"]
                 cur.execute(
-                    "INSERT INTO retracted_roasts (profile_epoch, drum_id, lot_code, reason, retracted_count, created_at_ms) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (int(profile_epoch), clean_drum, clean_lot, reason, int(retracted_count), now_ms),
+                    "INSERT INTO retracted_roasts (profile_epoch, drum_id, lot_code, reason, retracted_count, created_at_ms, affected_boundary) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        int(profile_epoch), clean_drum, clean_lot, reason, int(retracted_count), now_ms,
+                        None if boundary is None else int(boundary),
+                    ),
                 )
                 ret_id = int(cur.lastrowid)
                 cur.execute(
@@ -223,7 +276,36 @@ class RoastCkptStoreService:
                     cur.execute("ROLLBACK")
                 raise
             self._write_json_mirror()
-            return RetractionRecord(ret_id, int(profile_epoch), clean_drum, clean_lot, reason, int(retracted_count), now_ms)
+            return RetractionRecord(
+                ret_id, int(profile_epoch), clean_drum, clean_lot, reason, int(retracted_count), now_ms,
+                None if boundary is None else int(boundary),
+            )
+
+    def pending_repair(self) -> tuple[int, tuple[int, ...]] | None:
+        """Return (boundary_version, retraction_ids) for unconsumed retraction taint, if any."""
+        with self._lock:
+            cur = self._conn.cursor()
+            active_ver, _ = self._read_meta(cur)
+            row = cur.execute(
+                "SELECT meta_value FROM ledger_meta WHERE meta_key = 'repaired_through_retraction_id'"
+            ).fetchone()
+            repaired_through = int(row["meta_value"]) if row is not None else 0
+            rows = cur.execute(
+                "SELECT retraction_id, affected_boundary FROM retracted_roasts "
+                "WHERE affected_boundary IS NOT NULL AND retraction_id > ? ORDER BY retraction_id ASC",
+                (repaired_through,),
+            ).fetchall()
+            pending = [
+                (int(r["retraction_id"]), int(r["affected_boundary"]))
+                for r in rows
+                if int(r["affected_boundary"]) <= active_ver
+            ]
+            if not pending:
+                return None
+            return (
+                min(boundary for _, boundary in pending),
+                tuple(sorted(retraction_id for retraction_id, _ in pending)),
+            )
 
     def rollback_to_version(self, target_version: int) -> RollbackOutcome:
         """Roll back ledger to target_version and monotonically advance profile_epoch."""
@@ -246,6 +328,25 @@ class RoastCkptStoreService:
                 invalidated = int(
                     cur.execute("UPDATE drum_revisions SET active = 0 WHERE checkpoint_version > ?", (int(target_version),)).rowcount
                 )
+                consumed_rows = cur.execute(
+                    "SELECT retraction_id FROM retracted_roasts "
+                    "WHERE affected_boundary IS NOT NULL AND affected_boundary > ? ORDER BY retraction_id ASC",
+                    (int(target_version),),
+                ).fetchall()
+                consumed_ids = tuple(int(r["retraction_id"]) for r in consumed_rows)
+                meta_row = cur.execute(
+                    "SELECT meta_value FROM ledger_meta WHERE meta_key = 'repaired_through_retraction_id'"
+                ).fetchone()
+                repaired_through = int(meta_row["meta_value"]) if meta_row is not None else 0
+                if consumed_ids:
+                    repaired_through = max(repaired_through, max(consumed_ids))
+                    cur.execute(
+                        "INSERT OR IGNORE INTO ledger_meta VALUES ('repaired_through_retraction_id', '0')"
+                    )
+                    cur.execute(
+                        "UPDATE ledger_meta SET meta_value = ? WHERE meta_key = 'repaired_through_retraction_id'",
+                        (str(repaired_through),),
+                    )
                 new_epoch = active_epoch + 1
                 cur.execute("UPDATE ledger_meta SET meta_value = ? WHERE meta_key = 'active_version'", (str(int(target_version)),))
                 cur.execute("UPDATE ledger_meta SET meta_value = ? WHERE meta_key = 'active_epoch'", (str(new_epoch),))
@@ -257,7 +358,7 @@ class RoastCkptStoreService:
 
             restored = self._row_to_record(target_row)
             self._write_json_mirror()
-            return RollbackOutcome(active_ver, int(target_version), new_epoch, restored, invalidated)
+            return RollbackOutcome(active_ver, int(target_version), new_epoch, restored, invalidated, consumed_ids)
 
     def close(self) -> None:
         with self._lock:

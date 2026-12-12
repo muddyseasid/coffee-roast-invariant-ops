@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import Any, Sequence
 
 from coffee_roast_invariant.bean_lot_reducer import BeanLotReducerService, ReducerConfig
@@ -42,9 +43,10 @@ class RoastBatchPipeline:
         self.optimizer = MaillardStepOptService(optimizer_config or OptimizerConfig(), active_epoch=active_epoch)
         self.scorch_gate = ScorchAnomalyGateService(scorch_config or ScorchGateConfig(), active_epoch=active_epoch)
         if active_ver > 0:
-            self.optimizer.reset_to_checkpoint(active_epoch, active_ckpt.step_index, active_ckpt.weights)
+            self.optimizer.reset_to_checkpoint(active_epoch, active_ckpt.step_index, active_ckpt.restore_weights())
             self.scorch_gate.reset_epoch(active_epoch, restored_baseline=active_ckpt.caramelization_index)
         self._staged_samples: dict[tuple[str, str, int], AcceptedRoastSample] = {}
+        self._last_repair_note: dict[str, Any] | None = None
 
     @property
     def active_epoch(self) -> int:
@@ -68,10 +70,56 @@ class RoastBatchPipeline:
         ]
         return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode("utf-8")).hexdigest()
 
+    def _repair_pending_retractions(self) -> dict[str, Any] | None:
+        """Roll the ledger back past system-judged retraction taint before new work.
+
+        When a recorded retraction touches checkpoints still on the active chain,
+        the earliest tainted checkpoint is the affected boundary; the ledger is
+        rolled back to the checkpoint just before it and every downstream module
+        is fenced to the new epoch, so retracted roasts cannot leak into new
+        predictions. Already staged (uncommitted) samples are re-epoch fenced
+        rather than dropped.
+        """
+        pending = self.store.pending_repair()
+        if pending is None:
+            return None
+        boundary, retraction_ids = pending
+        outcome = self.store.rollback_to_version(boundary - 1)
+        new_epoch, restored = outcome.new_profile_epoch, outcome.restored_record
+        if self._staged_samples:
+            self._staged_samples = {
+                key: replace(sample, profile_epoch=new_epoch)
+                for key, sample in self._staged_samples.items()
+            }
+        self.scaler.reset_epoch(new_epoch)
+        self.reducer.reset_epoch(new_epoch)
+        self.optimizer.reset_to_checkpoint(new_epoch, restored.step_index, restored.restore_weights())
+        self.scorch_gate.reset_epoch(
+            new_epoch, restored_baseline=restored.caramelization_index if restored.version > 0 else None
+        )
+        note = {
+            "trigger": "retracted_roast_taint",
+            "boundary_version": boundary,
+            "restored_version": outcome.restored_version,
+            "rolled_back_from": outcome.rolled_back_from,
+            "new_profile_epoch": new_epoch,
+            "invalidated_revisions": outcome.invalidated_revisions,
+            "consumed_retraction_ids": list(retraction_ids),
+        }
+        self._last_repair_note = note
+        return note
+
+    def _take_repair_note(self) -> dict[str, Any] | None:
+        """Return and clear the most recent retraction-repair audit note."""
+        note = self._last_repair_note
+        self._last_repair_note = None
+        return note
+
     def stage_micro_batch(
         self, points: Sequence[RoastTelemetryPoint], causal_cutoff_ms: int | None = None
     ) -> IntakeBatchReport:
         """Ingest and buffer canonical roast telemetry prior to committing a lot step."""
+        self._repair_pending_retractions()
         epoch = self.active_epoch
         base = self.intake.default_policy
         policy = (
@@ -97,6 +145,8 @@ class RoastBatchPipeline:
         raw_severity_overrides: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """Scale, reduce, step optimizer, gate anomalies, and commit staged samples."""
+        self._repair_pending_retractions()
+        repair_note = self._take_repair_note()
         active_ver, epoch = self.store.get_active_state()
         target_ver = active_ver if expected_version is None else int(expected_version)
         ordered = sorted(self._staged_samples.values(), key=lambda item: item.canonical_key)
@@ -107,8 +157,8 @@ class RoastBatchPipeline:
         self.reducer.stage_features(scaled, profile_epoch=epoch)
         snapshot = self.reducer.reduce_all(model_weights=self.optimizer.current_weights_tuple())
 
-        prev_step, prev_weights = self.optimizer.step_index, self.optimizer.current_weights_tuple()
-        prev_baseline = self.scorch_gate.baseline_index
+        prev_opt_state = self.optimizer.capture_state()
+        prev_gate_state = self.scorch_gate.capture_state()
         step_res = self.optimizer.apply_step(profile_epoch=epoch, snapshot=snapshot)
         verdict = self.scorch_gate.evaluate_snapshot(snapshot, raw_severity_overrides=raw_severity_overrides)
 
@@ -123,21 +173,22 @@ class RoastBatchPipeline:
                 payload_hash=payload_hash, step_index=step_res.step_index, active_count=snapshot.active_count,
                 caramelization_index=snapshot.caramelization_index, weights=step_res.weights_after,
                 reduction_digest=snapshot.digest, quarantined_drums=verdict.quarantined_drums,
-                drum_revisions=revisions,
+                drum_revisions=revisions, weights_full=self.optimizer.current_weights_full_tuple(),
             )
         except Exception:
-            self.optimizer.reset_to_checkpoint(epoch, prev_step, prev_weights)
-            self.scorch_gate.reset_epoch(epoch, restored_baseline=prev_baseline)
+            self.optimizer.restore_state(prev_opt_state)
+            self.scorch_gate.restore_state(prev_gate_state)
             raise
 
         if outcome.idempotent_replay:
-            self.optimizer.reset_to_checkpoint(epoch, prev_step, prev_weights)
-            self.scorch_gate.reset_epoch(epoch, restored_baseline=prev_baseline)
+            self.optimizer.restore_state(prev_opt_state)
+            self.scorch_gate.restore_state(prev_gate_state)
 
         self._staged_samples.clear()
         return {
             "committed": outcome.committed, "idempotent_replay": outcome.idempotent_replay,
             "version": outcome.version, "profile_epoch": outcome.profile_epoch,
+            "retraction_repair": repair_note,
             "anchor": anchor.to_dict(), "reduction": snapshot.to_dict(),
             "optimizer_step": step_res.to_dict(), "scorch_verdict": verdict.to_dict(),
             "checkpoint": outcome.record.to_dict(),
@@ -174,6 +225,8 @@ class RoastBatchPipeline:
         return {
             "retraction_id": rec.retraction_id, "profile_epoch": rec.profile_epoch,
             "drum_id": rec.drum_id, "lot_code": rec.lot_code, "retracted_count": removed,
+            "affected_boundary": rec.affected_boundary,
+            "pending_repair": rec.affected_boundary is not None,
             "updated_reduction": snap.to_dict(),
         }
 
@@ -182,15 +235,17 @@ class RoastBatchPipeline:
         outcome = self.store.rollback_to_version(target_version)
         new_epoch, restored = outcome.new_profile_epoch, outcome.restored_record
         self._staged_samples.clear()
+        self._last_repair_note = None
         self.scaler.reset_epoch(new_epoch)
         self.reducer.reset_epoch(new_epoch)
-        self.optimizer.reset_to_checkpoint(new_epoch, restored.step_index, restored.weights)
+        self.optimizer.reset_to_checkpoint(new_epoch, restored.step_index, restored.restore_weights())
         self.scorch_gate.reset_epoch(
             new_epoch, restored_baseline=restored.caramelization_index if restored.version > 0 else None
         )
         return {
             "rolled_back_from": outcome.rolled_back_from, "restored_version": outcome.restored_version,
             "new_profile_epoch": new_epoch, "invalidated_revisions": outcome.invalidated_revisions,
+            "consumed_retraction_ids": list(outcome.consumed_retraction_ids),
             "restored_checkpoint": restored.to_dict(), "optimizer_state": self.optimizer.snapshot_state().to_dict(),
         }
 
@@ -198,10 +253,16 @@ class RoastBatchPipeline:
         """Inspect active ledger state and requested checkpoint record."""
         active_ver, active_epoch = self.store.get_active_state()
         ckpt = self.store.get_checkpoint(active_ver if version is None else int(version))
+        pending = self.store.pending_repair()
         return {
             "active_version": active_ver, "active_epoch": active_epoch,
             "checkpoint": ckpt.to_dict(), "optimizer_state": self.optimizer.snapshot_state().to_dict(),
             "quarantined_drums": list(self.scorch_gate.quarantined_drums),
+            "pending_repair": (
+                None
+                if pending is None
+                else {"boundary_version": pending[0], "retraction_ids": list(pending[1])}
+            ),
             "total_checkpoints": len(self.store.list_checkpoints()),
             "total_retractions": len(self.store.list_retractions()),
         }

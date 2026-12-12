@@ -43,6 +43,7 @@ class RoastCheckpointRecord:
     quarantined_drums: tuple[str, ...]
     status: str
     created_at_ms: int
+    weights_full: tuple[str, str, str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert checkpoint record into a JSON-serializable dictionary."""
@@ -55,11 +56,16 @@ class RoastCheckpointRecord:
             "active_count": self.active_count,
             "caramelization_index": self.caramelization_index,
             "weights": list(self.weights),
+            "weights_full": list(self.weights_full) if self.weights_full is not None else None,
             "reduction_digest": self.reduction_digest,
             "quarantined_drums": list(self.quarantined_drums),
             "status": self.status,
             "created_at_ms": self.created_at_ms,
         }
+
+    def restore_weights(self) -> tuple[str, str, str, str]:
+        """Return the full-precision restore weights, falling back to quantized ones."""
+        return self.weights_full if self.weights_full is not None else self.weights
 
 
 @dataclass(frozen=True)
@@ -84,6 +90,7 @@ class RetractionRecord:
     reason: str
     retracted_count: int
     created_at_ms: int
+    affected_boundary: int | None = None
 
 
 @dataclass(frozen=True)
@@ -95,3 +102,4 @@ class RollbackOutcome:
     new_profile_epoch: int
     restored_record: RoastCheckpointRecord
     invalidated_revisions: int
+    consumed_retraction_ids: tuple[int, ...] = ()

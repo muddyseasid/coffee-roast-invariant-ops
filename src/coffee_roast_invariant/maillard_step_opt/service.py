@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
+from typing import Any
 
 from coffee_roast_invariant.bean_lot_reducer.contracts import LotReductionSnapshot
 from coffee_roast_invariant.maillard_step_opt.contracts import (
@@ -58,6 +59,10 @@ class MaillardStepOptService:
     def current_weights_tuple(self) -> tuple[str, str, str, str]:
         """Return current weights as canonically quantized strings."""
         return tuple(self._quantize(val) for val in self._weights)
+
+    def current_weights_full_tuple(self) -> tuple[str, str, str, str]:
+        """Return current weights as exact full-precision Decimal strings."""
+        return tuple(str(val) for val in self._weights)
 
     def snapshot_state(self) -> CaramelModelWeights:
         """Capture current optimizer weights and staged buffer count."""
@@ -202,6 +207,45 @@ class MaillardStepOptService:
                 weights_after=weights_after,
                 weight_digest=self._compute_weight_digest(weights_after),
             )
+
+    def capture_state(self) -> dict[str, Any]:
+        """Capture the exact live optimizer state for lossless later restoration."""
+        return {
+            "profile_epoch": self._active_epoch,
+            "step_index": self._step_index,
+            "weights": tuple(str(val) for val in self._weights),
+            "last_lr": str(self._last_lr),
+            "last_grad_norm": str(self._last_grad_norm),
+            "was_clipped": self._was_clipped,
+            "staged": [
+                (str(weight_total), tuple(str(g) for g in grad_vec))
+                for weight_total, grad_vec in self._staged_weights_and_grads
+            ],
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        """Restore a state captured by capture_state without quantization loss."""
+        weights = tuple(str(val) for val in state["weights"])
+        if len(weights) != 4:
+            raise ValueError("captured weights must contain exactly 4 elements")
+        self._active_epoch = int(state["profile_epoch"])
+        self._step_index = int(state["step_index"])
+        self._weights = (
+            Decimal(weights[0]), Decimal(weights[1]), Decimal(weights[2]), Decimal(weights[3])
+        )
+        self._last_lr = Decimal(str(state["last_lr"]))
+        self._last_grad_norm = Decimal(str(state["last_grad_norm"]))
+        self._was_clipped = bool(state["was_clipped"])
+        self._staged_weights_and_grads = [
+            (
+                Decimal(str(weight_total)),
+                (
+                    Decimal(str(grad_vec[0])), Decimal(str(grad_vec[1])),
+                    Decimal(str(grad_vec[2])), Decimal(str(grad_vec[3])),
+                ),
+            )
+            for weight_total, grad_vec in state["staged"]
+        ]
 
     def reset_to_checkpoint(
         self,
